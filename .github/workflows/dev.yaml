@@ -1,0 +1,202 @@
+
+name: Build and Push to Docker Registry
+
+on:
+  push:
+    branches:
+      - main
+      - stg
+      - dev
+
+  # Allows you to run this workflow manually from the Actions tab
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Image version'
+        required: true
+
+env:
+  REGISTRY: "eryzakaria14/laravel-pool"
+  IMAGE_NAME: "laravel"
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout the repo 
+        uses: actions/checkout@v2
+
+      - name: Set short SHA
+        id: vars
+        run: echo "SHORT_SHA=$(echo $GITHUB_SHA | cut -c1-7)" >> $GITHUB_ENV
+
+      - name: Set Environment Tag Based on Branch
+        id: set-env
+        run: |
+          case "${GITHUB_REF_NAME}" in
+            "main")
+              echo "ENVIRONMENT=main" >> $GITHUB_ENV
+              cp .env.prod .env
+              ;;
+            "stg")
+              echo "ENVIRONMENT=stg" >> $GITHUB_ENV
+              cp .env.stg .env
+              ;;
+            "dev")
+              echo "ENVIRONMENT=dev" >> $GITHUB_ENV
+              cp .env.dev .env
+              ;;
+            *)
+              echo "ENVIRONMENT=dev" >> $GITHUB_ENV # Default to dev for other branches
+              ;;
+          esac
+          
+      - name: Login to Docker Hub
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build Docker image
+        run: |
+          docker build -t ${REGISTRY}:${IMAGE_NAME}-${{ env.SHORT_SHA }}-${{ env.ENVIRONMENT }} .
+
+      - name: Push Docker image
+        run: |
+          docker push ${REGISTRY}:${IMAGE_NAME}-${{ env.SHORT_SHA }}-${{ env.ENVIRONMENT }}
+          
+  deploy-prod:
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    if: github.ref == 'refs/heads/main'
+
+    steps:
+      - name: Set Environment Variables Based on Branch
+        id: set-env
+        run: |
+          if [[ "${GITHUB_REF_NAME}" == "main" ]]; then
+            echo "ENVIRONMENT=main" >> $GITHUB_ENV
+            echo "DEPLOY_HOST=${{ secrets.DEPLOY_HOST_PROD }}" >> $GITHUB_ENV
+            echo "DEPLOY_USERNAME=${{ secrets.DEPLOY_USERNAME_PROD }}" >> $GITHUB_ENV
+            echo "SHORT_SHA=$(echo $GITHUB_SHA | cut -c1-7)" >> $GITHUB_ENV
+          elif [[ "${GITHUB_REF_NAME}" == "stg" ]]; then
+            echo "ENVIRONMENT=stg" >> $GITHUB_ENV
+            echo "DEPLOY_HOST=${{ secrets.DEPLOY_HOST_DEV }}" >> $GITHUB_ENV
+            echo "DEPLOY_USERNAME=${{ secrets.DEPLOY_USERNAME_DEV }}" >> $GITHUB_ENV
+            echo "SHORT_SHA=$(echo $GITHUB_SHA | cut -c1-7)" >> $GITHUB_ENV
+          else
+            echo "ENVIRONMENT=dev" >> $GITHUB_ENV
+            echo "DEPLOY_HOST=${{ secrets.DEPLOY_HOST_DEV }}" >> $GITHUB_ENV
+            echo "DEPLOY_USERNAME=${{ secrets.DEPLOY_USERNAME_DEV }}" >> $GITHUB_ENV
+            echo "SHORT_SHA=$(echo $GITHUB_SHA | cut -c1-7)" >> $GITHUB_ENV
+          fi
+      - name: Deploy to Production Server
+        env:
+          DEPLOY_USER: ${{ secrets.DEPLOY_USERNAME_PROD }}
+          DEPLOY_SERVER: ${{ secrets.DEPLOY_HOST_PROD }}
+          SSHKEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
+        run: |
+          echo "${SSHKEY}" > private_key
+          chmod 600 private_key
+          ssh -i private_key -o StrictHostKeyChecking=no $DEPLOY_USER@$DEPLOY_SERVER 'bash -s' << 'EOF'
+            set -e
+            if docker ps -q --filter "name=laravel"; then
+              docker pull "eryzakaria14/laravel-pool:${{ env.SHORT_SHA }}-${{ env.ENVIRONMENT }}"
+              docker stop laravel
+              docker rm laravel
+            fi
+             docker run -d --name laravel -p 7001:80 --network app --restart always "eryzakaria14/laravel-pool:${{ env.SHORT_SHA }}-${{ env.ENVIRONMENT }}"
+          EOF
+          rm private_key
+  deploy-stg:
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    if: github.ref == 'refs/heads/stg'
+
+    steps:
+      - name: Set Environment Variables Based on Branch
+        id: set-env
+        run: |
+          if [[ "${GITHUB_REF_NAME}" == "main" ]]; then
+            echo "ENVIRONMENT=main" >> $GITHUB_ENV
+            echo "DEPLOY_HOST=${{ secrets.DEPLOY_HOST_PROD }}" >> $GITHUB_ENV
+            echo "DEPLOY_USERNAME=${{ secrets.DEPLOY_USERNAME_PROD }}" >> $GITHUB_ENV
+            echo "SHORT_SHA=$(echo $GITHUB_SHA | cut -c1-7)" >> $GITHUB_ENV
+          elif [[ "${GITHUB_REF_NAME}" == "stg" ]]; then
+            echo "ENVIRONMENT=stg" >> $GITHUB_ENV
+            echo "DEPLOY_HOST=${{ secrets.DEPLOY_HOST_DEV }}" >> $GITHUB_ENV
+            echo "DEPLOY_USERNAME=${{ secrets.DEPLOY_USERNAME_DEV }}" >> $GITHUB_ENV
+            echo "SHORT_SHA=$(echo $GITHUB_SHA | cut -c1-7)" >> $GITHUB_ENV
+          else
+            echo "ENVIRONMENT=dev" >> $GITHUB_ENV
+            echo "DEPLOY_HOST=${{ secrets.DEPLOY_HOST_DEV }}" >> $GITHUB_ENV
+            echo "DEPLOY_USERNAME=${{ secrets.DEPLOY_USERNAME_DEV }}" >> $GITHUB_ENV
+            echo "SHORT_SHA=$(echo $GITHUB_SHA | cut -c1-7)" >> $GITHUB_ENV
+          fi
+      - name: Deploy to Development Server
+        env:
+          DEPLOY_USER: ${{ secrets.DEPLOY_USERNAME_DEV }}
+          DEPLOY_SERVER: ${{ secrets.DEPLOY_HOST_DEV }}
+          SSHKEY: ${{ secrets.SSH_PRIVATE_KEY_DEV }}
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
+        run: |
+          echo "${SSHKEY}" > private_key
+          chmod 600 private_key
+          ssh -i private_key -o StrictHostKeyChecking=no $DEPLOY_USER@$DEPLOY_SERVER 'bash -s' << 'EOF'
+            set -e
+            if docker ps -q --filter "name=laravel"; then
+              docker pull "eryzakaria14/laravel-pool:laravel-${{ env.SHORT_SHA }}-${{ env.ENVIRONMENT }}"
+              docker stop laravel
+              docker rm laravel
+            fi
+            docker run -d --name laravel -p 8014:80 --label logging_jobname="laravel" --network app --restart always "eryzakaria14/laravel-pool:laravel-${{ env.SHORT_SHA }}-${{ env.ENVIRONMENT }}"
+          EOF
+          rm private_key
+        
+  deploy-dev:
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    if: github.ref == 'refs/heads/dev'
+
+    steps:
+      - name: Set Environment Variables Based on Branch
+        id: set-env
+        run: |
+          if [[ "${GITHUB_REF_NAME}" == "main" ]]; then
+            echo "ENVIRONMENT=main" >> $GITHUB_ENV
+            echo "DEPLOY_HOST=${{ secrets.DEPLOY_HOST_PROD }}" >> $GITHUB_ENV
+            echo "DEPLOY_USERNAME=${{ secrets.DEPLOY_USERNAME_PROD }}" >> $GITHUB_ENV
+            echo "SHORT_SHA=$(echo $GITHUB_SHA | cut -c1-7)" >> $GITHUB_ENV
+          elif [[ "${GITHUB_REF_NAME}" == "stg" ]]; then
+            echo "ENVIRONMENT=stg" >> $GITHUB_ENV
+            echo "DEPLOY_HOST=${{ secrets.DEPLOY_HOST_DEV }}" >> $GITHUB_ENV
+            echo "DEPLOY_USERNAME=${{ secrets.DEPLOY_USERNAME_DEV }}" >> $GITHUB_ENV
+            echo "SHORT_SHA=$(echo $GITHUB_SHA | cut -c1-7)" >> $GITHUB_ENV
+          else
+            echo "ENVIRONMENT=dev" >> $GITHUB_ENV
+            echo "DEPLOY_HOST=${{ secrets.DEPLOY_HOST_DEV }}" >> $GITHUB_ENV
+            echo "DEPLOY_USERNAME=${{ secrets.DEPLOY_USERNAME_DEV }}" >> $GITHUB_ENV
+            echo "SHORT_SHA=$(echo $GITHUB_SHA | cut -c1-7)" >> $GITHUB_ENV
+          fi
+      - name: Deploy to Development Server
+        env:
+          DEPLOY_USER: ${{ secrets.DEPLOY_USERNAME_DEV }}
+          DEPLOY_SERVER: ${{ secrets.DEPLOY_HOST_DEV }}
+          SSHKEY: ${{ secrets.SSH_PRIVATE_KEY_DEV }}
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
+        run: |
+          echo "${SSHKEY}" > private_key
+          chmod 600 private_key
+          ssh -i private_key -o StrictHostKeyChecking=no $DEPLOY_USER@$DEPLOY_SERVER 'bash -s' << 'EOF'
+            set -e
+            if docker ps -q --filter "name=laravel-dev"; then
+              docker pull "eryzakaria14/laravel-pool:laravel-${{ env.SHORT_SHA }}-${{ env.ENVIRONMENT }}"
+              docker stop laravel-dev
+              docker rm laravel-dev
+            fi
+            docker run -d --name laravel-dev -p 127.0.0.1:7001:80 --label logging_jobname="laravel" --network app --restart always "eryzakaria14/laravel-pool:laravel-${{ env.SHORT_SHA }}-${{ env.ENVIRONMENT }}"
+          EOF
+          rm private_key
